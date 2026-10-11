@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  selftest:
+    name: 离线自检 (Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 离线自检（不联网、不需要账号）
+        run: python connect.py --selftest
+
+      - name: 确认模块都能导入
+        run: python -c "import campusnet.wizard, campusnet.selftest, campusnet.taskschd, campusnet.runner; print('imports OK')"
+
+  no-secrets:
+    name: 仓库隐私检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 不应提交的文件是否混进来
+        run: |
+          bad=0
+          for f in config.json .env; do
+            if [ -e "$f" ]; then echo "::error::$f 不应出现在仓库里"; bad=1; fi
+          done
+          if [ -d logs ]; then echo "::error::logs/ 不应出现在仓库里"; bad=1; fi
+          exit $bad
+
+      - name: 凭据字段是否被硬编码
+        run: |
+          fail=0
+
+          # 1) 形如 password = "一长串" 的赋值，且值不含占位符字符 < > *
+          #    （README 里的示例 "password_enc": "<DPAPI 密文>" 会被排除）
+          if grep -rInE '(CAMPUS_PASSWORD|password_enc|password_plain)"?[[:space:]]*[:=][[:space:]]*"[^"<>*]{20,}"' \
+               --include='*.py' --include='*.json' --include='*.md' . ; then
+            echo "::error::疑似硬编码的凭据"
+            fail=1
+          fi
+
+          # 2) DPAPI 密文特征：很长的纯 base64
+          if grep -rInE '"password_enc"[[:space:]]*:[[:space:]]*"[A-Za-z0-9+/]{100,}={0,2}"' \
+               --include='*.py' --include='*.json' . ; then
+            echo "::error::发现疑似 DPAPI 密文"
+            fail=1
+          fi
+
+          # 3) 明显的真实域名/IP 硬编码（示例域名与文档用 IP 除外）
+          if grep -rInE 'https?://[A-Za-z0-9.-]+\.(edu|ac)\.[a-z]{2,}' \
+               --include='*.py' . | grep -v 'example\.' ; then
+            echo "::error::源码里出现了真实的教育机构域名"
+            fail=1
+          fi
+
+          if [ "$fail" -eq 0 ]; then echo "未发现硬编码凭据或真实站点信息"; fi
+          exit $fail

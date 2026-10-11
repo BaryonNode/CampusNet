@@ -1,0 +1,32 @@
+# ---- 凭据与本地配置：绝对不要提交 ----
+config.json
+.env
+
+# ---- 运行期产物 ----
+logs/
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# ---- 打包产物 ----
+build/
+dist/
+*.spec
+# 但项目自带的打包配置必须提交，否则别人 clone 下来无法打包
+!CampusNet.spec
+
+# ---- 逆向/抓包过程材料（可能含真实域名、会话与账号，不进公开仓库）----
+probe/
+captures/
+*.har
+*.pcap
+
+# ---- 编辑器与系统 ----
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+desktop.ini
