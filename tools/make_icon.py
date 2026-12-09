@@ -10,8 +10,26 @@
 from __future__ import annotations
 
 import pathlib
+import sys
 
 from PIL import Image, ImageDraw
+
+
+def _utf8_stdout() -> None:
+    """把 stdout/stderr 切到 UTF-8。
+
+    CI（GitHub 的 Windows runner）和控制台重定向时，Python 的默认 stdout
+    编码可能是 cp1252/GBK，`print` 中文会直接 UnicodeEncodeError 挂掉。
+    这里统一切成 UTF-8，并在不支持时退化为替换字符，绝不因为打印而失败。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+_utf8_stdout()
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 S = 1024                      # 先画大图再缩放，边缘更干净
