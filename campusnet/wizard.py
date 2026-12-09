@@ -109,16 +109,45 @@ class Wizard(tk.Tk):
         row += 2
 
         btns = ttk.Frame(root)
-        btns.grid(row=row, column=0, columnspan=3, sticky="ew", pady=10)
+        btns.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(10, 4))
         self.btn_detect = ttk.Button(btns, text="自动探测并保存", command=self._do_detect)
         self.btn_detect.pack(side="left", padx=4)
         self.btn_save = ttk.Button(btns, text="保存", command=self._do_save)
         self.btn_save.pack(side="left", padx=4)
         self.btn_test = ttk.Button(btns, text="立即测试连接", command=self._do_test)
         self.btn_test.pack(side="left", padx=4)
-        self.btn_task = ttk.Button(btns, text="开机自动认证", command=self._do_task)
-        self.btn_task.pack(side="left", padx=4)
         row += 1
+
+        # ---------------- 自动化 ----------------
+        auto = ttk.LabelFrame(root, text="自动化（都不用常驻后台，也不占内存）")
+        auto.grid(row=row, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
+        row += 1
+
+        self.var_boot = tk.BooleanVar(value=True)
+        self.chk_boot = ttk.Checkbutton(
+            auto, text="开机自动认证（登录后 / 网络建立时）", variable=self.var_boot)
+        self.chk_boot.grid(row=0, column=0, columnspan=4, sticky="w", padx=6, pady=(6, 2))
+
+        self.var_watch = tk.BooleanVar(value=True)
+        self.chk_watch = ttk.Checkbutton(
+            auto, text="断线自动巡检，每", variable=self.var_watch)
+        self.chk_watch.grid(row=1, column=0, sticky="w", padx=6, pady=2)
+        self.var_minutes = tk.StringVar(value=str(taskschd.DEFAULT_WATCH_MINUTES))
+        self.spn_minutes = ttk.Spinbox(auto, from_=taskschd.WATCH_MIN_MINUTES,
+                                       to=taskschd.WATCH_MAX_MINUTES, width=5,
+                                       textvariable=self.var_minutes)
+        self.spn_minutes.grid(row=1, column=1, sticky="w")
+        ttk.Label(auto, text="分钟检查一次（1–120）；断网且校园网在范围内才重连"
+                  ).grid(row=1, column=2, sticky="w")
+
+        act = ttk.Frame(auto)
+        act.grid(row=2, column=0, columnspan=4, sticky="ew", padx=6, pady=(6, 8))
+        self.btn_apply = ttk.Button(act, text="应用设置", command=self._do_apply)
+        self.btn_apply.pack(side="left", padx=(0, 4))
+        self.btn_remove = ttk.Button(act, text="全部移除", command=self._do_remove_task)
+        self.btn_remove.pack(side="left", padx=4)
+        self.lbl_task = ttk.Label(act, text="", foreground="#666")
+        self.lbl_task.pack(side="left", padx=12)
 
         self.lbl_log = ttk.Label(
             root, text="日志：%s" % (log.LOG_FILE_PATH or "（未启用文件日志）"),
@@ -132,6 +161,12 @@ class Wizard(tk.Tk):
                                              font=("Consolas", 9))
         self.txt.grid(row=row, column=0, columnspan=3, sticky="nsew", **pad)
         root.rowconfigure(row, weight=1)
+
+        # 打开界面时就把自动化状态读出来显示
+        try:
+            self._refresh_task()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _open_log(self) -> None:
         """打开日志所在目录（找不到就提示）。"""
@@ -346,23 +381,57 @@ class Wizard(tk.Tk):
 
         self._bg(work, done, self.btn_test)
 
-    def _do_task(self) -> None:
+    def _refresh_task(self) -> None:
+        """把计划任务的当前状态显示到界面上。"""
+        st = taskschd.current_config()
+        if not st.get("installed"):
+            self.lbl_task.configure(text="状态：未注册")
+            return
+        parts = []
+        if st.get("boot"):
+            parts.append("开机自动认证")
+        if st.get("watch"):
+            parts.append("巡检每 %d 分钟" % st.get("minutes", 0))
+        self.lbl_task.configure(text="状态：已注册（%s）" % "，".join(parts or ["无触发器"]))
+
+    def _read_minutes(self) -> int:
+        return taskschd.clamp_minutes(self.var_minutes.get())
+
+    def _do_apply(self) -> None:
+        """按当前勾选与间隔重新注册任务（覆盖旧的）。"""
         if not self._do_save():
             return
-        installed, _ = taskschd.status()
-        if installed:
-            if messagebox.askyesno(APP_NAME, "已经注册过自动认证任务。\n要移除它吗？"):
-                ok, msg = taskschd.uninstall()
-                messagebox.showinfo(APP_NAME, msg)
+        boot = bool(self.var_boot.get())
+        watch = bool(self.var_watch.get())
+        minutes = self._read_minutes()
+        self.var_minutes.set(str(minutes))
+
+        if not boot and not watch:
+            messagebox.showinfo(
+                APP_NAME,
+                "两项都没勾选，等于不需要任何自动任务。\n\n"
+                "如果想把已有的任务删掉，请点「全部移除」。")
             return
-        if messagebox.askyesno(APP_NAME,
-                               "注册计划任务：每次网络一连上就自动认证。\n"
-                               "不会常驻后台，也不占内存。\n\n继续吗？"):
-            ok, msg = taskschd.install()
-            if ok:
-                messagebox.showinfo(APP_NAME, msg)
-            else:
-                messagebox.showerror(APP_NAME, msg)
+
+        ok, msg = taskschd.install(boot=boot, watch=watch, watch_minutes=minutes)
+        (messagebox.showinfo if ok else messagebox.showerror)(APP_NAME, msg)
+        self._refresh_task()
+
+    def _do_remove_task(self) -> None:
+        """彻底移除计划任务。"""
+        st = taskschd.current_config()
+        if not st.get("installed"):
+            messagebox.showinfo(APP_NAME, "当前没有注册自动任务。")
+            return
+        if not messagebox.askyesno(
+                APP_NAME,
+                "确定要移除自动任务吗？\n\n"
+                "移除后：开机不会自动认证，也不会定时巡检。\n"
+                "手动双击本程序仍然可以认证。"):
+            return
+        ok, msg = taskschd.uninstall()
+        (messagebox.showinfo if ok else messagebox.showerror)(APP_NAME, msg)
+        self._refresh_task()
 
 
 def smoke_test() -> int:
@@ -377,8 +446,10 @@ def smoke_test() -> int:
             for _ in range(5):
                 app.update()
             need = ("var_user", "var_pwd", "var_ssid", "var_cas", "var_ep", "var_service",
-                    "btn_detect", "btn_save", "btn_test", "btn_task", "btn_services",
-                    "cmb_ssid", "cmb_service", "txt", "lbl_log")
+                    "btn_detect", "btn_save", "btn_test", "btn_services",
+                    "btn_apply", "btn_remove", "chk_boot", "chk_watch",
+                    "spn_minutes", "var_minutes", "var_boot", "var_watch",
+                    "lbl_task", "cmb_ssid", "cmb_service", "txt", "lbl_log")
             missing = [n for n in need if not hasattr(app, n)]
             logger = log.get()
             log.get().info("GUI 自检：窗口构造完成")

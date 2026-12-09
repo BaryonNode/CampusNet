@@ -61,6 +61,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--selftest", action="store_true", help="离线自检")
     p.add_argument("--gui-smoketest", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--dry-run", action="store_true", help="演练，不提交认证")
+    p.add_argument("--connect", action="store_true",
+                   help="立刻认证一次，不打开界面")
+    p.add_argument("--monitor", action="store_true",
+                   help="巡检模式：校园网不在范围内就跳过；配 --task install 时注册断线巡检")
+    p.add_argument("--watch-minutes", type=int, default=5, metavar="N",
+                   help="巡检间隔分钟数（1-120，默认 5）")
     p.add_argument("--force", action="store_true", help="即使当前能上网也强制走一遍")
     p.add_argument("-v", "--verbose", action="store_true", help="输出调试日志")
     p.add_argument("--config", help="指定配置文件路径")
@@ -117,16 +123,22 @@ def cmd_services(cfg) -> int:
     return 0
 
 
-def cmd_task(action: str) -> int:
+def cmd_task(action: str, watch: bool = False, watch_minutes: int = 5) -> int:
     from campusnet import taskschd
     if action == "install":
-        ok, msg = taskschd.install()
+        # --monitor 表示"开机自动认证 + 巡检"；不带则只有开机自动认证
+        ok, msg = taskschd.install(boot=True, watch=watch,
+                                   watch_minutes=watch_minutes)
     elif action == "uninstall":
         ok, msg = taskschd.uninstall()
     elif action == "run":
         ok, msg = taskschd.run_now()
     else:
         ok, msg = taskschd.status()
+        if ok:
+            st = taskschd.current_config()
+            print("开机自动认证：%s" % ("已开启" if st["boot"] else "未开启"))
+            print("自动巡检：%s" % (("每 %d 分钟" % st["minutes"]) if st["watch"] else "未开启"))
     print(msg)
     return 0 if ok else 1
 
@@ -162,7 +174,8 @@ def main(argv: list[str] | None = None) -> int:
     log.register_secret(cfg.username)
 
     if args.task:
-        return cmd_task(args.task)
+        return cmd_task(args.task, watch=args.monitor,
+                        watch_minutes=args.watch_minutes)
     if args.wlan_scan:
         return cmd_wlan_scan(cfg)
     if args.check:
@@ -178,16 +191,22 @@ def main(argv: list[str] | None = None) -> int:
         from campusnet import wizard
         return wizard.run_wizard(cfg_path)
 
-    # ---- 无参数：没有配置就弹向导，否则静默认证 ----
-    if not cfg.ready():
-        if args.silent:
-            log.get().warning("尚未完成配置，无法自动认证（请先运行一次图形向导）")
-            return 2
-        from campusnet import wizard
-        return wizard.run_wizard(cfg_path)
+    # ---- 一次性动作：只认证，不开界面 ----
+    if args.silent or args.connect:
+        if not cfg.ready():
+            if args.silent:
+                log.get().warning("尚未完成配置，无法自动认证（请先运行一次图形向导）")
+                return 2
+            from campusnet import wizard
+            print("尚未完成配置，正在打开配置向导……")
+            return wizard.run_wizard(cfg_path)
+        ok = runner.connect(cfg, watch=args.monitor)
+        return 0 if ok else 1
 
-    ok = runner.connect(cfg)
-    return 0 if ok else 1
+    # ---- 无参数：始终打开图形界面 ----
+    # （以前是"配置好了就静默认证"，导致双击再也进不去界面、改不了设置）
+    from campusnet import wizard
+    return wizard.run_wizard(cfg_path)
 
 
 if __name__ == "__main__":

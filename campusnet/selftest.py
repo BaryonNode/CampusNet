@@ -13,7 +13,8 @@ from urllib.parse import quote, urlencode
 
 import requests
 
-from . import cas, config as config_mod, crypto, eportal, log, portal, taskschd
+from . import (cas, config as config_mod, crypto, eportal, log, portal, runner,
+               taskschd, wlan)
 from .wlan import _parse_block
 
 # ---- 合成夹具（RFC 5737 文档用 IP + example 域名）----
@@ -237,13 +238,70 @@ def run_selftest() -> int:
               config_mod.Config().service == config_mod.DEFAULT_SERVICE)
     rep.section("【默认值】")
 
-    # ---------- 11) 计划任务模板 ----------
-    xml = taskschd._TASK_XML.format(
-        description="d", eventlog=taskschd._EVENT_LOG, delay="PT5S",
-        command="app.exe", arguments="--silent", workdir="%WORKDIR%")
-    rep.check("计划任务 XML 可渲染且含 Event ID 10000",
+    # ---------- 11) 计划任务模板（三个触发器可自由组合）----------
+    logon_pt = "PT%dS" % taskschd.DEFAULT_LOGON_DELAY
+    _base = dict(description="d", command="app.exe",
+                 arguments="--silent", workdir="%WORKDIR%")
+    ev = taskschd._EVENT_TRIGGER.format(eventlog=taskschd._EVENT_LOG, event_delay="PT5S")
+    lg = taskschd._LOGON_TRIGGER.format(user="DOMAIN\\user", logon_delay=logon_pt)
+    tr = taskschd._WATCH_TRIGGER.format(minutes=5)
+
+    xml = taskschd._TASK_XML.format(triggers=ev + lg, **_base)
+    rep.check("含网络建立事件触发器（Event ID 10000）",
               "EventID=10000" in xml and "NetworkProfile" in xml)
+    rep.check("含开机登录触发器（主动连校园网）",
+              "<LogonTrigger>" in xml and ("<Delay>%s</Delay>" % logon_pt) in xml,
+              logon_pt)
+    rep.check("登录触发器绑定了具体用户（否则需要管理员）",
+              "<UserId>DOMAIN\\user</UserId>" in xml)
+    rep.check("不带巡检时没有 TimeTrigger", "<TimeTrigger>" not in xml)
+    rep.check("重复触发不堆进程（IgnoreNew）", "IgnoreNew" in xml)
     rep.check("任务名固定", bool(taskschd.TASK_NAME))
+
+    wxml = taskschd._TASK_XML.format(triggers=ev + lg + tr, **_base)
+    rep.check("巡检版含「每 5 分钟」重复触发器",
+              "<TimeTrigger>" in wxml and "<Interval>PT5M</Interval>" in wxml)
+    rep.check("巡检版保留原有的两个触发器",
+              "<EventTrigger>" in wxml and "<LogonTrigger>" in wxml)
+    rep.check("巡检版一共 3 个触发器",
+              sum(wxml.count(t) for t in ("<EventTrigger>", "<LogonTrigger>",
+                                          "<TimeTrigger>")) == 3)
+    rep.check("巡检间隔可配置",
+              "<Interval>PT30M</Interval>" in taskschd._WATCH_TRIGGER.format(minutes=30))
+    owxml = taskschd._TASK_XML.format(triggers=tr, **_base)
+    rep.check("只开巡检时不含开机触发器",
+              "<TimeTrigger>" in owxml and "<EventTrigger>" not in owxml
+              and "<LogonTrigger>" not in owxml)
+    rep.check("巡检版命令带 --monitor",
+              "--monitor" in taskschd._launch_command(watch=True)[1])
+    rep.check("非巡检版命令不带 --monitor",
+              "--monitor" not in taskschd._launch_command(watch=False)[1])
+
+    # 巡检间隔的边界
+    rep.check("巡检间隔夹取：0 → 1 分钟", taskschd.clamp_minutes(0) == 1)
+    rep.check("巡检间隔夹取：999 → 120 分钟", taskschd.clamp_minutes(999) == 120)
+    rep.check("巡检间隔夹取：非法输入回落到默认值",
+              taskschd.clamp_minutes("abc") == taskschd.DEFAULT_WATCH_MINUTES)
+    rep.check("巡检间隔夹取：15 原样保留", taskschd.clamp_minutes("15") == 15)
+
+    import inspect as _inspect
+    rep.check("install() 支持开机/巡检/间隔三个参数",
+              {"boot", "watch", "watch_minutes"}.issubset(
+                  _inspect.signature(taskschd.install).parameters))
+    rep.check("能读回任务当前配置（供界面显示）",
+              callable(getattr(taskschd, "current_config", None)))
+    rep.check("有 in_range 判定函数（判断校园网在不在范围内）",
+              callable(getattr(wlan, "in_range", None)))
+    rep.check("runner.connect 支持 watch 参数",
+              "watch" in _inspect.signature(runner.connect).parameters)
+
+    # ---------- 11c) 控制台输出解码（中文 netsh/schtasks 不乱码）----------
+    from . import decode_console
+    txt = "无线网络连接"
+    rep.check("UTF-8 输出能正确解码", decode_console(txt.encode("utf-8")) == txt)
+    rep.check("GBK 输出能正确解码（中文 Windows 的 netsh/schtasks）",
+              decode_console(txt.encode("gbk")) == txt)
+    rep.check("空输入返回空串", decode_console(b"") == "")
     rep.section("【计划任务】")
 
     print("\n" + "=" * 70)

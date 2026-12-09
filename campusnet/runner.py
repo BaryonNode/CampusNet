@@ -108,15 +108,18 @@ def authorize_gateway(cfg, session: requests.Session, info) -> AuthOutcome:
 # 主流程
 # --------------------------------------------------------------------------
 
-def connect(cfg) -> bool:
+def connect(cfg, watch: bool = False) -> bool:
     """完整链路：L0 → 自动识别 → L1 → (L2 → L3 → L4) 重试。
+
+    watch=True 时进入"巡检模式"：校园网不在无线范围内就直接跳过，
+    不做无谓的连接尝试（每 5 分钟巡检一次时用，省时间也省电）。
 
     安全网：如果为了认证切换了无线却最终失败，会把原来的网络切回去。
     """
     logger = log.get()
     previous_ssid = wlan.current_ssid()
 
-    ok = _connect_inner(cfg)
+    ok = _connect_inner(cfg, watch=watch)
 
     if (not ok and previous_ssid and cfg.ssid
             and previous_ssid != cfg.ssid.strip()
@@ -133,7 +136,7 @@ def connect(cfg) -> bool:
     return ok
 
 
-def _connect_inner(cfg) -> bool:
+def _connect_inner(cfg, watch: bool = False) -> bool:
     logger = log.get()
     session = portal.new_session(cfg)
 
@@ -141,6 +144,15 @@ def _connect_inner(cfg) -> bool:
     if not cfg.force and verify.is_online(cfg, session):
         logger.info("当前已可正常上网，无需认证")
         return True
+
+    # 0.5) 巡检模式：不在范围内就别折腾了
+    if watch and cfg.ssid:
+        reach = wlan.in_range(cfg.ssid)
+        if reach is False:
+            logger.info("校园网「%s」不在无线范围内，跳过本次巡检", cfg.ssid.strip())
+            return True
+        if reach is None:
+            logger.debug("无法判断 %s 是否在范围内，继续尝试", cfg.ssid.strip())
 
     # 1) 系统代理提示 / 可选清理
     enabled, server = proxy_status()

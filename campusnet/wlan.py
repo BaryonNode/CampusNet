@@ -9,7 +9,7 @@ import socket
 import subprocess
 import time
 
-from . import log
+from . import decode_console, log
 
 _KEYS = {
     "name": ["名称", "name"],
@@ -34,10 +34,7 @@ def _run(args: list[str], timeout: int = 20) -> tuple[int, str]:
     try:
         p = subprocess.run(args, capture_output=True, timeout=timeout,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        out = p.stdout.decode("utf-8", "replace")
-        if not out.strip():
-            out = p.stdout.decode("gbk", "replace")
-        return p.returncode, out
+        return p.returncode, decode_console(p.stdout)
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return 1, ""
 
@@ -137,6 +134,31 @@ def scan_networks() -> list[dict[str, str]]:
     if cur is not None:
         nets.append(cur)
     return nets
+
+
+def in_range(ssid: str) -> bool | None:
+    """目标无线当前是否在范围内（扫描结果里能看到）。
+
+    返回：
+        True  —— 在范围内
+        False —— 明确不在范围内（巡检时可以据此跳过，不白折腾）
+        None  —— 无法判断（无线关闭 / 扫描失败 / 未配置 SSID），交给调用方决定
+    """
+    target = (ssid or "").strip()
+    if not target:
+        return None
+    if not show_interfaces():
+        return None
+    nets = scan_networks()
+    if not nets:
+        return None
+    names = {(n.get("ssid") or "").strip() for n in nets}
+    if target in names:
+        return True
+    # 部分网卡不会把"当前已连接的网络"列进扫描结果，这里兜一下
+    if is_connected_to(target):
+        return True
+    return False
 
 
 def network_auth(ssid: str) -> str:
@@ -255,16 +277,69 @@ def get_local_ip_for(host: str, port: int = 80) -> str | None:
         s.close()
 
 
-def ensure_connected(ssid: str, auto_connect: bool = True, timeout: int = 45) -> bool:
+def wait_for_service(seconds: int = 30) -> bool:
+    """等待无线服务就绪。
+
+    开机刚登录时 `netsh wlan show interfaces` 可能返回空（WLAN AutoConfig 服务
+    还没起来），此时直接 connect 会失败。这里轮询等待，最多 seconds 秒。
+    """
+    deadline = time.time() + max(0, seconds)
+    while True:
+        if show_interfaces():
+            return True
+        if time.time() >= deadline:
+            log.get().warning("无线服务在 %d 秒内未就绪", seconds)
+            return False
+        time.sleep(2)
+
+
+def ensure_connected(ssid: str, auto_connect: bool = True, timeout: int = 60,
+                     attempts: int = 3, grace: int = 0) -> bool:
+    """确保连上目标无线；连不上就主动触发关联，并重试若干次。
+
+    grace：可选的"宽限期"秒数，先让 Windows 自己连，连上了就不去抢。
+    默认 0（不等待，直接连）—— 校园网配置通常已设为"自动连接"，
+    真连上了这里第一步就返回了，不需要额外等待。
+    """
+    logger = log.get()
     if is_connected_to(ssid):
-        log.get().info("无线已连接：%s", ssid)
+        logger.info("无线已连接：%s", ssid)
         return True
     if not auto_connect:
-        log.get().warning("未连接到 %s，且已禁用自动关联", ssid)
+        logger.warning("未连接到 %s，且已禁用自动关联", ssid)
         return False
+
+    # 开机场景：先等无线服务出现
+    wait_for_service(seconds=min(30, max(5, timeout // 2)))
+
+    # 可选宽限期：让 Windows 自己先试
+    grace_deadline = time.time() + max(0, grace)
+    while time.time() < grace_deadline:
+        if is_connected_to(ssid):
+            logger.info("无线已连接：%s（Windows 自动连接成功）", ssid)
+            return True
+        time.sleep(1.5)
+
     if not ensure_profile(ssid):
         return False
-    log.get().info("正在连接无线：%s", ssid)
-    if not connect(ssid):
-        return False
-    return wait_for_association(ssid, timeout=timeout)
+
+    deadline = time.time() + timeout
+    for i in range(1, max(1, attempts) + 1):
+        if is_connected_to(ssid):
+            logger.info("无线已连接：%s", ssid)
+            return True
+
+        logger.info("正在连接无线：%s（第 %d/%d 次）", ssid, i, attempts)
+        connect(ssid)
+
+        # 单次最多等 timeout/attempts 秒，且不超过 20 秒
+        per = max(6, min(20, timeout // max(1, attempts)))
+        if wait_for_association(ssid, timeout=per):
+            return True
+
+        if time.time() >= deadline:
+            break
+        time.sleep(3)
+
+    logger.warning("未能连接到 %s", ssid)
+    return False

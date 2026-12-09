@@ -2,17 +2,64 @@
 
 **不含任何学校专属的默认值**：认证域名与网关地址留空，
 由 `portal.autodetect()` 在连上校园网后自动识别，或在向导里手动填写。
+
+配置位置（按顺序查找）：
+    1. `--config` 指定的路径
+    2. 程序目录/config.json       —— 便携模式（解压即用、拷走即走）
+    3. `%LOCALAPPDATA%/CampusNet/config.json`
+**保存时优先写 3**，因为这样升级（解压新版本覆盖旧目录）不会丢配置；
+若 2 已存在则继续用 2，保持便携。
 """
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 from dataclasses import asdict, dataclass, field
 
-from . import app_root, log, secrets_win
+from . import APP_NAME, app_root, log, secrets_win
 
 ROOT = app_root()
-CONFIG_FILE = ROOT / "config.json"
+
+
+def _localappdata_dir() -> pathlib.Path | None:
+    la = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    return (pathlib.Path(la) / APP_NAME) if la else None
+
+
+def config_candidates() -> list[pathlib.Path]:
+    """按优先级列出可能的配置文件位置。"""
+    out = [ROOT / "config.json"]
+    d = _localappdata_dir()
+    if d:
+        out.append(d / "config.json")
+    return out
+
+
+def primary_config_path() -> pathlib.Path:
+    """保存位置：便携配置优先，否则放 %LOCALAPPDATA%（升级不丢）。"""
+    portable = ROOT / "config.json"
+    if portable.exists():
+        return portable
+    d = _localappdata_dir()
+    if d:
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            return d / "config.json"
+        except OSError:
+            pass
+    return portable
+
+
+def find_config_path() -> pathlib.Path:
+    """读取位置：第一个存在的候选；都不存在则返回默认保存位置。"""
+    for c in config_candidates():
+        if c.exists():
+            return c
+    return primary_config_path()
+
+
+CONFIG_FILE = find_config_path()
 
 # 协议层的默认值（属于厂商产品路径，与具体学校无关）
 DEFAULT_EPORTAL_INDEX = "/eportal/index.jsp"
@@ -122,7 +169,11 @@ class Config:
         return data
 
     def save(self, path: pathlib.Path | None = None) -> pathlib.Path:
-        target = path or CONFIG_FILE
+        target = pathlib.Path(path) if path else primary_config_path()
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
         target.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2),
                           encoding="utf-8")
         return target
@@ -130,7 +181,7 @@ class Config:
 
 def load(path: pathlib.Path | None = None, dry_run: bool = False,
          force: bool = False) -> Config:
-    target = path or CONFIG_FILE
+    target = pathlib.Path(path) if path else find_config_path()
     cfg = Config()
     if target.exists():
         try:
@@ -149,4 +200,4 @@ def load(path: pathlib.Path | None = None, dry_run: bool = False,
 
 
 def exists(path: pathlib.Path | None = None) -> bool:
-    return (path or CONFIG_FILE).exists()
+    return (pathlib.Path(path) if path else find_config_path()).exists()
